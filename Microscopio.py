@@ -15,7 +15,7 @@ import sys
 # --- CONFIGURACIÓN ---
 SERIAL_PORT = '/dev/ttyACM0'  # Revisa esto en tu Linux
 BAUD_RATE = 115200
-CAMERA_INDEX = 2  # 0 suele ser la webcam integrada, 1 la USB externa (prueba)
+CAMERA_INDEX = 0  # 0 suele ser la webcam integrada, 1 la USB externa (prueba)
 
 # Inicializar Serial
 try:
