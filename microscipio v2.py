@@ -13,7 +13,8 @@ BAUD_RATE = 115200
 CAMERA_INDEX = 0 
 
 # Variables Globales de Estado
-metrica_actual = 'laplaciano' # Por defecto
+metrica_actual = 'energia' # Por defecto usamos la del Paper
+roi_bbox = None # Guardará la tupla (x, y, w, h) seleccionada manualmente
 
 # --- INICIALIZACIÓN ---
 try:
@@ -22,7 +23,7 @@ try:
     print(f"[OK] Conectado al STM32 en {SERIAL_PORT}")
 except Exception as e:
     print(f"[ERROR] No se pudo conectar al Serial: {e}")
-    # sys.exit() # Comentado para pruebas sin motor conectado
+    # sys.exit() 
     ser = None
 
 cap = cv2.VideoCapture(CAMERA_INDEX)
@@ -33,64 +34,136 @@ if not cap.isOpened():
 # --- FUNCIONES DE CONTROL ---
 
 def mover_motor(comando):
-    """ Envía comando al STM32 """
+    """ Envía comando al STM32 (o simula si no hay conexión) """
     if ser is None: 
-        print(f"[SIMULACION] Motor: {comando}")
+        # print(f"[SIMULACION] Motor: {comando}") # Descomentar para depurar
         time.sleep(0.1)
         return
 
     ser.write(comando.encode())
-    # Tiempos de espera según el tipo de movimiento
-    if comando in ['F', 'B']: # Movimientos largos
+    if comando in ['F', 'B']: 
         time.sleep(0.3)
-    else: # Movimientos cortos ('u', 'd')
+    else: 
         time.sleep(0.1)
     ser.reset_input_buffer()
 
-def calcular_metrica(frame, metodo='laplaciano'):
-    """ 
-    Calcula el puntaje de enfoque según el método seleccionado.
-    Retorna: float (Score)
+def obtener_roi_imagen(gray_frame):
     """
-    # Convertir a escala de grises una sola vez
+    Recorta la imagen basándose en la selección manual (roi_bbox).
+    Si no hay selección manual, define un comportamiento por defecto.
+    """
+    global roi_bbox
+    
+    # 1. Si el usuario seleccionó un ROI manualmente
+    if roi_bbox is not None:
+        x, y, w, h = roi_bbox
+        # Verificación de seguridad (que no se salga de la imagen)
+        if w > 0 and h > 0:
+            roi = gray_frame[y:y+h, x:x+w]
+            if roi.size > 0:
+                return roi
+    
+    # 2. Si NO hay selección manual, usamos una lógica por defecto
+    # (Usamos un recorte central genérico de 400x400 para no procesar bordes negros)
+    h, w = gray_frame.shape
+    tam = 400
+    if h < tam or w < tam: # Si la imagen es pequeña, usar toda
+        return gray_frame
+        
+    cy, cx = h // 2, w // 2
+    y1 = max(0, cy - tam//2)
+    x1 = max(0, cx - tam//2)
+    return gray_frame[y1:y1+tam, x1:x1+tam]
+
+def calcular_metrica(frame, metodo):
+    """ 
+    Calcula el score de enfoque en el ROI seleccionado.
+    """
+    # 1. Preprocesamiento general
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     
+    # 2. OBTENER EL ROI (Manual o Automático)
+    roi = obtener_roi_imagen(gray)
+    
+    # Si el ROI es inválido o muy pequeño, retornamos 0
+    if roi.size == 0 or roi.shape[0] < 5 or roi.shape[1] < 5:
+        return 0.0
+
+    # --- ALGORITMOS ---
+
     if metodo == 'laplaciano':
-        # Varianza del Laplaciano (Detección de bordes)
-        # Sensible a bordes finos. Estándar de la industria.
-        val = cv2.Laplacian(gray, cv2.CV_64F).var()
-        return val
+        # Varianza del Laplaciano
+        return cv2.Laplacian(roi, cv2.CV_64F).var()
         
     elif metodo == 'varianza':
-        # Varianza de la intensidad de píxeles (Histogram spread)
-        # Bueno si la imagen tiene negros muy negros y blancos muy blancos (Shadowgraphy)
-        return np.var(gray)
+        # Varianza de Intensidad
+        return np.var(roi)
         
     elif metodo == 'espectral':
-        # Métrica basada en FFT (Transformada de Fourier)
-        # Una imagen enfocada tiene más energía en altas frecuencias.
-        # 1. Calcular FFT 2D
-        f = np.fft.fft2(gray)
+        # FFT en el ROI seleccionado
+        f = np.fft.fft2(roi)
         fshift = np.fft.fftshift(f)
-        # 2. Calcular Espectro de Magnitud (Logarítmico para escala manejable)
-        magnitude = 20 * np.log(np.abs(fshift) + 1e-10) # +1e-10 evita log(0)
-        # 3. La media de la magnitud suele subir cuando hay más detalles (frecuencias altas)
-        return np.mean(magnitude)
+        power_spectrum = np.abs(fshift) ** 2 
+        
+        rows, cols = roi.shape
+        crow, ccol = rows // 2, cols // 2
+        y, x = np.ogrid[-crow:rows-crow, -ccol:cols-ccol]
+        r2 = x*x + y*y 
+        
+        weighted_sum = np.sum(power_spectrum * r2)
+        total_energy = np.sum(power_spectrum)
+        
+        if total_energy == 0: return 0.0
+        return (weighted_sum / total_energy) / 10000.0
+
+    elif metodo == 'energia':
+        # Modified Enclosed Energy (Garcia-Sucerquia et al.)
+        
+        img_float = roi.astype(np.float64)
+        total_energy = np.sum(img_float)
+        if total_energy == 0: return 0.0
+        
+        # Centro de Masa (CoM) RELATIVO al ROI
+        y_idxs, x_idxs = np.indices(roi.shape)
+        com_x = np.sum(x_idxs * img_float) / total_energy
+        com_y = np.sum(y_idxs * img_float) / total_energy
+        
+        # Distancias al CoM
+        r2 = (x_idxs - com_x)**2 + (y_idxs - com_y)**2
+        distancias = np.sqrt(r2)
+        
+        # Ordenamiento y Energía Acumulada
+        flat_dist = distancias.flatten()
+        flat_val = img_float.flatten()
+        
+        sorted_indices = np.argsort(flat_dist)
+        
+        cumulative_energy = np.cumsum(flat_val[sorted_indices])
+        cumulative_energy_norm = cumulative_energy / total_energy
+        
+        # Buscar radio del 90%
+        umbral = 0.90
+        idx_threshold = np.argmax(cumulative_energy_norm > umbral)
+        radio_encerrado = flat_dist[sorted_indices[idx_threshold]]
+        
+        # Retornar inverso (queremos maximizar el score cuando el radio es mínimo)
+        return 100.0 / (radio_encerrado + 1e-5)
     
     return 0.0
 
 def ejecutar_autoenfoque(metodo_seleccionado):
-    """ Rutina completa de barrido y ajuste fino """
+    """ Rutina de autoenfoque """
     print(f"\n--- INICIANDO AUTOENFOQUE [{metodo_seleccionado.upper()}] ---")
-    
+    if roi_bbox:
+        print(f"   [INFO] Usando ROI manual: {roi_bbox}")
+    else:
+        print(f"   [INFO] Usando ROI automático (centro)")
+
     # 1. BARRIDO GRUESO
     print(">> Etapa 1: Barrido Grueso")
     max_score = -1
     best_step = 0
-    scores = []
     
-    # Supongamos un rango seguro de 20 pasos 'F' (Forward)
-    # NOTA: Asegúrate de tener espacio físico o usar fines de carrera
     RANGO_BARRIDO = 20
     
     for i in range(RANGO_BARRIDO):
@@ -98,9 +171,8 @@ def ejecutar_autoenfoque(metodo_seleccionado):
         if not ret: break
         
         score = calcular_metrica(frame, metodo_seleccionado)
-        scores.append(score)
         
-        print(f"   Step {i}: Score = {score:.2f}")
+        print(f"   Step {i}: Score = {score:.4f}")
         
         if score > max_score:
             max_score = score
@@ -108,113 +180,148 @@ def ejecutar_autoenfoque(metodo_seleccionado):
             
         mover_motor('F')
         
-        # Pequeña visualización durante el proceso
+        # Dibujar ROI si existe para visualización
+        if roi_bbox:
+            rx, ry, rw, rh = roi_bbox
+            cv2.rectangle(frame, (rx, ry), (rx+rw, ry+rh), (255, 0, 0), 2)
+            
         cv2.imshow('Microscopio', frame)
         cv2.waitKey(1)
 
-    print(f">> Pico encontrado en paso {best_step}. Regresando...")
+    print(f">> Pico paso {best_step}. Regresando...")
     
     # 2. RETORNO
     pasos_atras = RANGO_BARRIDO - best_step
     for _ in range(pasos_atras):
         mover_motor('B')
         
-    # 3. AJUSTE FINO (Hill Climbing)
-    print(">> Etapa 2: Ajuste Fino (Hill Climbing)")
+    # 3. AJUSTE FINO
+    print(">> Etapa 2: Ajuste Fino")
     last_score = -1
-    # Leemos el frame actual tras regresar
     ret, frame = cap.read()
     last_score = calcular_metrica(frame, metodo_seleccionado)
     
-    direccion = 'u' # up (fino adelante)
+    direccion = 'u'
     
-    for i in range(12): # Intentos limitados para no oscilar eternamente
+    for i in range(12): 
         mover_motor(direccion)
         
         ret, frame = cap.read()
         curr_score = calcular_metrica(frame, metodo_seleccionado)
         
-        print(f"   Fino {i} ({direccion}): Score = {curr_score:.2f}")
+        print(f"   Fino {i} ({direccion}): Score = {curr_score:.4f}")
         
         if curr_score < last_score:
-            # Si el foco baja, nos pasamos -> Invertir dirección
-            print("   [!] Foco empeoró, invirtiendo dirección.")
             if direccion == 'u': direccion = 'd'
             else: direccion = 'u'
         else:
-            # Si mejora, actualizamos el record
             last_score = curr_score
             
-        # Visualización rápida
+        if roi_bbox:
+            rx, ry, rw, rh = roi_bbox
+            cv2.rectangle(frame, (rx, ry), (rx+rw, ry+rh), (255, 0, 0), 2)
+
         cv2.imshow('Microscopio', frame)
         cv2.waitKey(1)
             
     print("--- ENFOQUE FINALIZADO ---\n")
 
-def mostrar_menu_consola():
-    """ Pausa el video y pide input en la terminal """
-    global metrica_actual
-    print("\n" + "="*40)
-    print("      MENÚ DE CONTROL DE MICROSCOPIO")
-    print("="*40)
-    print(f"Métrica actual: {metrica_actual.upper()}")
-    print("1. Re-Enfocar ahora")
-    print("2. Cambiar a métrica: LAPLACIANO")
-    print("3. Cambiar a métrica: VARIANZA (Intensidad)")
-    print("4. Cambiar a métrica: ESPECTRAL (FFT)")
-    print("5. Volver al video")
-    print("6. Salir")
+def seleccionar_roi_manual(frame):
+    """ Abre interfaz gráfica para seleccionar ROI """
+    global roi_bbox
+    print("\n--- SELECCIÓN DE ROI MANUAL ---")
+    print("1. Dibuja un recuadro con el mouse.")
+    print("2. Presiona SPACE o ENTER para confirmar.")
+    print("3. Presiona 'c' para cancelar la selección.")
     
-    opcion = input("Selecciona una opción (1-6): ")
+    # selectROI bloquea la ejecución hasta que el usuario termine
+    bbox = cv2.selectROI("SELECCIONAR ROI (Enter: Confirmar, c: Cancelar)", frame, fromCenter=False, showCrosshair=True)
+    cv2.destroyWindow("SELECCIONAR ROI (Enter: Confirmar, c: Cancelar)")
+    
+    # Si bbox es (0,0,0,0) significa que el usuario canceló
+    if bbox is not None and bbox[2] > 0 and bbox[3] > 0:
+        roi_bbox = bbox
+        print(f"[OK] ROI fijado en: {roi_bbox}")
+    else:
+        print("[CANCELADO] No se seleccionó ROI.")
+
+def mostrar_menu_consola(frame_actual):
+    """ Pausa el video y pide input en la terminal """
+    global metrica_actual, roi_bbox
+    print("\n" + "="*50)
+    print("      MENÚ DE CONTROL")
+    print("="*50)
+    print(f"Métrica actual: {metrica_actual.upper()}")
+    print(f"ROI actual: {'MANUAL' if roi_bbox else 'AUTO (Centro)'}")
+    print("-" * 20)
+    print("1. Ejecutar AUTOENFOQUE")
+    print("2. Seleccionar ROI Manualmente (GUI)")
+    print("3. Borrar ROI (Volver a Auto/Centro)")
+    print("-" * 20)
+    print("4. Métrica: LAPLACIANO")
+    print("5. Métrica: VARIANZA")
+    print("6. Métrica: ESPECTRAL")
+    print("7. Métrica: ENERGÍA ENCERRADA")
+    print("-" * 20)
+    print("9. Volver al video")
+    print("0. Salir")
+    
+    opcion = input("Opción: ")
     
     if opcion == '1':
         ejecutar_autoenfoque(metrica_actual)
     elif opcion == '2':
-        metrica_actual = 'laplaciano'
-        print("Métrica cambiada a LAPLACIANO")
+        seleccionar_roi_manual(frame_actual)
     elif opcion == '3':
-        metrica_actual = 'varianza'
-        print("Métrica cambiada a VARIANZA")
-    elif opcion == '4':
-        metrica_actual = 'espectral'
-        print("Métrica cambiada a ESPECTRAL")
-    elif opcion == '6':
-        print("Saliendo...")
-        return False # False indica cerrar programa
+        roi_bbox = None
+        print("ROI Reiniciado a Automático.")
+    elif opcion == '4': metrica_actual = 'laplaciano'
+    elif opcion == '5': metrica_actual = 'varianza'
+    elif opcion == '6': metrica_actual = 'espectral'
+    elif opcion == '7': metrica_actual = 'energia'
+    elif opcion == '0':
+        return False 
     
-    return True # True indica continuar
+    return True 
 
 # --- BUCLE PRINCIPAL (Display) ---
 print("Sistema listo.")
-print("Presiona 'm' en la ventana de video para abrir el MENU.")
-print("Presiona 'q' para salir directamente.")
+print("Teclas: 'm'=Menu, 'r'=ROI, 'c'=Borrar ROI, 'q'=Salir")
 
 running = True
 while running:
     ret, frame = cap.read()
     if not ret: break
 
-    # Calcular score solo para mostrar en pantalla
+    # Dibujar el ROI si existe para que el usuario sepa que está activo
+    if roi_bbox is not None:
+        x, y, w, h = roi_bbox
+        cv2.rectangle(frame, (x, y), (x+w, y+h), (255, 0, 0), 2)
+        cv2.putText(frame, "ROI MANUAL", (x, y-10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 0), 2)
+
+    # Calcular score en tiempo real (para visualizar)
     score_vis = calcular_metrica(frame, metrica_actual)
     
-    # Dibujar info en pantalla
-    cv2.putText(frame, f"Metrica: {metrica_actual}", (10, 30), 
-                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
-    cv2.putText(frame, f"Score: {score_vis:.1f}", (10, 60), 
-                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-    cv2.putText(frame, "'m': Menu / 'q': Salir", (10, frame.shape[0]-20), 
-                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1)
+    # Textos en pantalla
+    cv2.putText(frame, f"Metrica: {metrica_actual}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+    cv2.putText(frame, f"Score: {score_vis:.2f}", (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+    cv2.putText(frame, "'r': ROI / 'c': Clear / 'm': Menu", (10, frame.shape[0]-20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1)
 
     cv2.imshow('Microscopio', frame)
 
-    # Captura de teclado (1ms de espera)
     key = cv2.waitKey(1) & 0xFF
 
     if key == ord('q'):
         running = False
     elif key == ord('m'):
-        # Al presionar 'm', el video se congelará y pasamos a la consola
-        running = mostrar_menu_consola()
+        running = mostrar_menu_consola(frame)
+    elif key == ord('r'):
+        # Acceso rápido para seleccionar ROI sin entrar al menú
+        seleccionar_roi_manual(frame)
+    elif key == ord('c'):
+        # Acceso rápido para borrar ROI
+        roi_bbox = None
+        print("[INFO] ROI Manual eliminado.")
 
 # Limpieza
 cap.release()
