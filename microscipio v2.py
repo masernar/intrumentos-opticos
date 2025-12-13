@@ -10,7 +10,7 @@ import sys
 # --- CONFIGURACIÓN ---
 SERIAL_PORT = '/dev/ttyACM0'  
 BAUD_RATE = 115200
-CAMERA_INDEX = 0 
+CAMERA_INDEX = 2 
 
 # Variables Globales de Estado
 metrica_actual = 'energia' # Por defecto usamos la del Paper
@@ -42,9 +42,9 @@ def mover_motor(comando):
 
     ser.write(comando.encode())
     if comando in ['F', 'B']: 
-        time.sleep(0.3)
+        time.sleep(0.5)
     else: 
-        time.sleep(0.1)
+        time.sleep(0.3)
     ser.reset_input_buffer()
 
 def obtener_roi_imagen(gray_frame):
