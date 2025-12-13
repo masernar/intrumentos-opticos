@@ -190,10 +190,35 @@ def ejecutar_autoenfoque(metodo_seleccionado):
 
     print(f">> Pico paso {best_step}. Regresando...")
     
-    # 2. RETORNO
-    pasos_atras = RANGO_BARRIDO - best_step
-    for _ in range(pasos_atras):
+   # ---------------------------------------------------------
+    # 2. RETORNO CON ANTI-BACKLASH (CORRECCIÓN DE HOLGURA)
+    # ---------------------------------------------------------
+    pasos_para_volver = RANGO_BARRIDO - best_step
+    
+    # Cantidad de pasos extra para asegurar que se tensen los engranajes.
+    # Empieza con 5. Si tu riel tiene mucho juego, sube a 10 o 20.
+    PASOS_BACKLASH = 8 
+    
+    print(f">> Regresando al pico con compensación de holgura ({PASOS_BACKLASH} pasos extra)...")
+    
+    # A) Retrocedemos hasta el punto deseado + el extra
+    total_atras = pasos_para_volver + PASOS_BACKLASH
+    for _ in range(total_atras):
         mover_motor('B')
+        # Pequeña pausa visual opcional
+        # cv2.imshow('Microscopio', frame); cv2.waitKey(1)
+
+    time.sleep(0.2) # Pausa para estabilizar mecánica
+    
+    # B) Avanzamos los pasos extra (recuperación)
+    # Ahora llegamos al punto exacto pero EMPUJANDO ('F'), igual que en el barrido.
+    print(f">> Recuperando holgura (Avanzando {PASOS_BACKLASH})...")
+    for _ in range(PASOS_BACKLASH):
+        mover_motor('F')
+        # cv2.imshow('Microscopio', frame); cv2.waitKey(1)
+        
+    print(">> Posición recuperada. Iniciando ajuste fino...")
+    # ---------------------------------------------------------
         
     # 3. AJUSTE FINO
     print(">> Etapa 2: Ajuste Fino")
