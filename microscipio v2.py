@@ -197,7 +197,7 @@ def ejecutar_autoenfoque(metodo_seleccionado):
     
     # Cantidad de pasos extra para asegurar que se tensen los engranajes.
     # Empieza con 5. Si tu riel tiene mucho juego, sube a 10 o 20.
-    PASOS_BACKLASH = 8 
+    PASOS_BACKLASH = 5 
     
     print(f">> Regresando al pico con compensación de holgura ({PASOS_BACKLASH} pasos extra)...")
     
@@ -208,7 +208,7 @@ def ejecutar_autoenfoque(metodo_seleccionado):
         # Pequeña pausa visual opcional
         # cv2.imshow('Microscopio', frame); cv2.waitKey(1)
 
-    time.sleep(0.2) # Pausa para estabilizar mecánica
+    time.sleep(0.3) # Pausa para estabilizar mecánica
     
     # B) Avanzamos los pasos extra (recuperación)
     # Ahora llegamos al punto exacto pero EMPUJANDO ('F'), igual que en el barrido.
